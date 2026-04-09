@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+import time
 
 logging.basicConfig(
     level=logging.INFO,
@@ -33,7 +34,14 @@ logger = logging.getLogger(__name__)
 
 def run_cli() -> None:
     """Start an interactive REPL session with the Kusto agent."""
+    import config
     from agent import KustoAgent
+
+    try:
+        config.validate()
+    except ValueError as exc:
+        print(f"[Configuration Error] {exc}")
+        sys.exit(1)
 
     agent = KustoAgent()
 
@@ -75,6 +83,14 @@ def run_cli() -> None:
 
 def run_api() -> None:
     """Start the FastAPI server."""
+    import config
+
+    try:
+        config.validate()
+    except ValueError as exc:
+        print(f"[Configuration Error] {exc}")
+        sys.exit(1)
+
     try:
         import uvicorn
     except ImportError:
@@ -100,14 +116,16 @@ def run_api() -> None:
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=config.API_CORS_ORIGINS,
+        allow_methods=["POST", "GET"],
+        allow_headers=["Content-Type", "Authorization"],
     )
 
-    # One agent per session (keyed by session_id).  For production use a
-    # proper session store (Redis, database, etc.).
-    _sessions: dict[str, KustoAgent] = {}
+    # Session store: maps session_id → (KustoAgent, last_access_timestamp)
+    # Sessions idle for more than SESSION_TTL_SECONDS are evicted.
+    SESSION_TTL_SECONDS = 3600  # 1 hour
+    MAX_SESSIONS = 500
+    _sessions: dict[str, tuple[KustoAgent, float]] = {}
 
     class ChatRequest(BaseModel):
         message: str
@@ -121,6 +139,33 @@ def run_api() -> None:
         message: str
         session_id: str
 
+    def _get_or_create_session(session_id: str) -> KustoAgent:
+        """Return existing agent for session_id, or create a new one.
+
+        Evicts idle sessions (TTL exceeded) and enforces MAX_SESSIONS limit.
+        """
+        now = time.monotonic()
+
+        # Evict expired sessions
+        expired = [sid for sid, (_, ts) in _sessions.items() if now - ts > SESSION_TTL_SECONDS]
+        for sid in expired:
+            del _sessions[sid]
+
+        if session_id in _sessions:
+            agent, _ = _sessions[session_id]
+            _sessions[session_id] = (agent, now)
+            return agent
+
+        if len(_sessions) >= MAX_SESSIONS:
+            # Evict the least-recently-used session
+            lru_sid = min(_sessions, key=lambda s: _sessions[s][1])
+            del _sessions[lru_sid]
+            logger.warning("Session limit reached; evicted session %s", lru_sid)
+
+        agent = KustoAgent()
+        _sessions[session_id] = (agent, now)
+        return agent
+
     @app.get("/health")
     def health() -> dict:
         return {"status": "ok"}
@@ -130,10 +175,7 @@ def run_api() -> None:
         if not request.message.strip():
             raise HTTPException(status_code=400, detail="message must not be empty")
 
-        if request.session_id not in _sessions:
-            _sessions[request.session_id] = KustoAgent()
-
-        agent = _sessions[request.session_id]
+        agent = _get_or_create_session(request.session_id)
         try:
             reply = agent.chat(request.message)
         except Exception as exc:  # noqa: BLE001
@@ -145,7 +187,9 @@ def run_api() -> None:
     @app.post("/reset", response_model=ResetResponse)
     def reset(session_id: str = "default") -> ResetResponse:
         if session_id in _sessions:
-            _sessions[session_id].reset()
+            agent, ts = _sessions[session_id]
+            agent.reset()
+            _sessions[session_id] = (agent, ts)
         return ResetResponse(message="Conversation history cleared.", session_id=session_id)
 
     uvicorn.run(app, host=config.API_HOST, port=config.API_PORT)
